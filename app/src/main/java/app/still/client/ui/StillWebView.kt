@@ -29,7 +29,8 @@ fun StillWebView(
 ) {
     // Re-inject distraction-stripping CSS/JS whenever Focus preferences change
     LaunchedEffect(settings) {
-        webView.evaluateJavascript(FocusInjector.buildScript(settings), null)
+        val loggedIn = RouteGuard.isLoggedIn()
+        webView.evaluateJavascript(FocusInjector.buildScript(settings, loggedIn), null)
     }
 
     AndroidView(
@@ -43,10 +44,9 @@ fun StillWebView(
                 setBackgroundColor(Color.BLACK)
 
                 // Persist login session cookies cleanly
-                CookieManager.getInstance().apply {
-                    setAcceptCookie(true)
-                    setAcceptThirdPartyCookies(webView, true)
-                }
+                val cookieManager = CookieManager.getInstance()
+                cookieManager.setAcceptCookie(true)
+                cookieManager.setAcceptThirdPartyCookies(webView, true)
 
                 this.settings.apply {
                     javaScriptEnabled = true
@@ -58,6 +58,9 @@ fun StillWebView(
                     useWideViewPort = true
                     builtInZoomControls = false
                     displayZoomControls = false
+                    // Strip "; wv" WebView marker so Instagram treats the session as
+                    // standard mobile Chrome and avoids embedded-browser login loops.
+                    userAgentString = userAgentString.replace("; wv", "").replace("Version/4.0 ", "")
                 }
 
                 webChromeClient = WebChromeClient()
@@ -70,11 +73,16 @@ fun StillWebView(
                         if (!request.isForMainFrame) return false
 
                         return when {
+                            RouteGuard.isAuthUrl(url) -> false
                             RouteGuard.isAllowedUrl(url) -> false
                             RouteGuard.isInstagramHost(url) -> {
-                                // Redirect Home/Explore/Stories back to calm Inbox
-                                view.loadUrl(RouteGuard.INBOX_URL)
-                                true
+                                // Only force-redirect to Inbox once the user actually has a session cookie
+                                if (RouteGuard.isLoggedIn()) {
+                                    view.loadUrl(RouteGuard.INBOX_URL)
+                                    true
+                                } else {
+                                    false
+                                }
                             }
                             else -> {
                                 // Open external links outside the client
@@ -88,12 +96,16 @@ fun StillWebView(
 
                     override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                         super.onPageStarted(view, url, favicon)
-                        view.evaluateJavascript(FocusInjector.buildScript(settings), null)
+                        val shouldApplyFocus = RouteGuard.isLoggedIn() && !RouteGuard.isAuthUrl(url)
+                        view.evaluateJavascript(FocusInjector.buildScript(settings, shouldApplyFocus), null)
                     }
 
                     override fun onPageFinished(view: WebView, url: String?) {
                         super.onPageFinished(view, url)
-                        view.evaluateJavascript(FocusInjector.buildScript(settings), null)
+                        // Flush cookies immediately so sessionid persists across redirects/restarts
+                        CookieManager.getInstance().flush()
+                        val shouldApplyFocus = RouteGuard.isLoggedIn() && !RouteGuard.isAuthUrl(url)
+                        view.evaluateJavascript(FocusInjector.buildScript(settings, shouldApplyFocus), null)
                     }
                 }
 

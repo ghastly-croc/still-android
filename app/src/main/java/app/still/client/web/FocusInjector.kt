@@ -6,19 +6,20 @@ import app.still.client.data.FocusSettings
  * Generates the CSS and JavaScript injected into Instagram web pages to
  * enforce a true OLED dark appearance and strip distracting UI elements.
  *
- * Instagram periodically updates its obfuscated CSS class names, so selectors
- * rely primarily on semantic attributes (`href`, `aria-label`, `role`).
+ * Authentication, 2FA, challenge, and consent screens are intentionally left
+ * untouched (apart from OLED background color) so sign-in flows never break.
  */
 object FocusInjector {
 
-    fun buildScript(settings: FocusSettings): String {
-        val css = buildCss(settings)
+    fun buildScript(settings: FocusSettings, isLoggedIn: Boolean = RouteGuard.isLoggedIn()): String {
+        val css = buildCss(settings, isLoggedIn)
             .replace("\\", "\\\\")
             .replace("`", "\\`")
             .replace("$", "\\$")
 
         val hideSeenJs = if (settings.hideReadReceipts) "true" else "false"
         val hideClutterJs = if (settings.hideReelCountsAndComments) "true" else "false"
+        val loggedInJs = if (isLoggedIn) "true" else "false"
 
         return """
             (function() {
@@ -31,25 +32,56 @@ object FocusInjector {
               }
               styleEl.textContent = `$css`;
 
-              // Force Instagram web dark color scheme
+              // Force dark background cleanly without breaking auth layouts
               document.documentElement.classList.add('_aa4d');
               document.documentElement.style.backgroundColor = '#000000';
               if (document.body) {
                 document.body.style.backgroundColor = '#000000';
               }
 
-              // SPA route guard: redirect disallowed routes back to inbox
-              const ALLOWED = ['/direct', '/reels', '/reel/', '/accounts/login', '/accounts/onetap', '/challenge', '/consent', '/oauth'];
+              // Track login state from native CookieManager (sessionid is HttpOnly)
+              window.__stillLoggedIn = $loggedInJs;
+
+              const AUTH_PREFIXES = [
+                '/accounts/',
+                '/challenge',
+                '/consent',
+                '/privacy/',
+                '/oauth',
+                '/auth_platform',
+                '/fxcal',
+                '/checkpoint',
+                '/login'
+              ];
+              const APP_PREFIXES = ['/direct', '/reels', '/reel/'];
+
+              function isAuthPath(path) {
+                return AUTH_PREFIXES.some(prefix => path.startsWith(prefix));
+              }
+
               function enforceRoute() {
                 const path = window.location.pathname || '/';
-                const isAllowed = ALLOWED.some(prefix => path.startsWith(prefix));
+                // Never interrupt login, 2FA, challenge, or unauthenticated flows
+                if (!window.__stillLoggedIn || isAuthPath(path)) return;
+
+                const isAllowed = APP_PREFIXES.some(prefix => path.startsWith(prefix));
                 if (!isAllowed) {
-                  window.location.replace('${RouteGuard.INBOX_URL}');
+                  // Small delay lets Instagram finish writing post-login state/cookies
+                  clearTimeout(window.__stillRedirectTimer);
+                  window.__stillRedirectTimer = setTimeout(() => {
+                    const currentPath = window.location.pathname || '/';
+                    if (window.__stillLoggedIn && !isAuthPath(currentPath) && !APP_PREFIXES.some(p => currentPath.startsWith(p))) {
+                      window.location.replace('${RouteGuard.INBOX_URL}');
+                    }
+                  }, 350);
                 }
               }
 
-              // Soft DOM cleanup for elements without stable CSS selectors
               function scrubDistractions() {
+                const path = window.location.pathname || '/';
+                // Never hide elements on login / 2FA / consent / challenge pages
+                if (!window.__stillLoggedIn || isAuthPath(path)) return;
+
                 if ($hideSeenJs) {
                   document.querySelectorAll('span, div').forEach(el => {
                     if (el.children.length === 0) {
@@ -61,8 +93,7 @@ object FocusInjector {
                   });
                 }
 
-                if ($hideClutterJs && window.location.pathname.startsWith('/reel')) {
-                  // Hide numeric engagement counts next to icons on Reels
+                if ($hideClutterJs && path.startsWith('/reel')) {
                   document.querySelectorAll('span').forEach(el => {
                     if (el.children.length === 0) {
                       const txt = (el.textContent || '').trim();
@@ -76,13 +107,11 @@ object FocusInjector {
                   });
                 }
 
-                // Hide "Open in app" / promo banners
+                // Hide only standalone "Open app" / "Use the app" buttons (never parent sections/dialogs)
                 document.querySelectorAll('a[href*="play.google.com"], button').forEach(el => {
                   const t = (el.textContent || '').trim().toLowerCase();
                   if (t === 'open app' || t === 'use the app' || t === 'get app') {
-                    const bar = el.closest('div[role="dialog"], header, section');
-                    if (bar) bar.style.display = 'none';
-                    else el.style.display = 'none';
+                    el.style.display = 'none';
                   }
                 });
               }
@@ -93,15 +122,15 @@ object FocusInjector {
                 const origPush = history.pushState;
                 history.pushState = function() {
                   origPush.apply(this, arguments);
-                  setTimeout(() => { enforceRoute(); scrubDistractions(); }, 100);
+                  setTimeout(() => { enforceRoute(); scrubDistractions(); }, 150);
                 };
                 const origReplace = history.replaceState;
                 history.replaceState = function() {
                   origReplace.apply(this, arguments);
-                  setTimeout(() => { enforceRoute(); scrubDistractions(); }, 100);
+                  setTimeout(() => { enforceRoute(); scrubDistractions(); }, 150);
                 };
                 window.addEventListener('popstate', () => {
-                  setTimeout(() => { enforceRoute(); scrubDistractions(); }, 100);
+                  setTimeout(() => { enforceRoute(); scrubDistractions(); }, 150);
                 });
 
                 const observer = new MutationObserver(() => scrubDistractions());
@@ -114,10 +143,29 @@ object FocusInjector {
         """.trimIndent()
     }
 
-    private fun buildCss(settings: FocusSettings): String {
+    private fun buildCss(settings: FocusSettings, isLoggedIn: Boolean): String {
+        val baseCss = """
+            /* True OLED Black baseline */
+            html, body {
+              background-color: #000000 !important;
+            }
+            :root {
+              --still-accent: ${settings.accentTone.hex};
+            }
+            ::-webkit-scrollbar {
+              display: none !important;
+              width: 0 !important;
+              height: 0 !important;
+            }
+        """.trimIndent()
+
+        // Keep login/auth screens completely clean of distraction-hiding selectors
+        if (!isLoggedIn) {
+            return baseCss
+        }
+
         val onlineCss = if (settings.hideOnlineDots) {
             """
-            /* Hide green online activity dots */
             div[aria-label*="Active now" i],
             span[aria-label*="Active now" i],
             div[style*="rgb(66, 183, 42)"],
@@ -130,7 +178,6 @@ object FocusInjector {
 
         val storiesCss = if (settings.hideStoriesAndNotes) {
             """
-            /* Hide Stories tray, Notes carousel, and Home/Explore links */
             a[href="/explore/"],
             a[href="/explore"],
             a[href="/"],
@@ -144,7 +191,6 @@ object FocusInjector {
 
         val reelsClutterCss = if (settings.hideReelCountsAndComments) {
             """
-            /* Hide comment button, like counts, and audio remix badges on Reels */
             button[aria-label*="Comment" i],
             div[role="button"][aria-label*="Comment" i],
             svg[aria-label*="Comment" i],
@@ -173,8 +219,9 @@ object FocusInjector {
         }
 
         return """
-            /* True OLED Black baseline */
-            html, body, main, section, header, footer, nav,
+            $baseCss
+
+            main, section, header, footer, nav,
             div[role="main"], div[role="navigation"] {
               background-color: #000000 !important;
             }
@@ -191,18 +238,6 @@ object FocusInjector {
             /* Remove red notification dots */
             div[aria-label*="notification" i] span {
               background-color: transparent !important;
-            }
-
-            /* Accent highlight for inputs/focus states */
-            :root {
-              --still-accent: ${settings.accentTone.hex};
-            }
-
-            /* Smooth, minimal scrollbars */
-            ::-webkit-scrollbar {
-              display: none !important;
-              width: 0 !important;
-              height: 0 !important;
             }
 
             $onlineCss
