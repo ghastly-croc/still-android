@@ -45,7 +45,7 @@ fun StillWebView(
                 // Persist login session cookies cleanly
                 CookieManager.getInstance().apply {
                     setAcceptCookie(true)
-                    setAcceptThirdPartyCookies(this@apply, true)
+                    setAcceptThirdPartyCookies(webView, true)
                 }
 
                 this.settings.apply {
