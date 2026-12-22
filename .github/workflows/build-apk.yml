@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -42,3 +42,14 @@ jobs:
           name: still-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           retention-days: 30
+
+      - name: Attach APK to GitHub Release v0.1.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk Still-v0.1.0.apk
+          if gh release view v0.1.0 >/dev/null 2>&1; then
+            gh release upload v0.1.0 Still-v0.1.0.apk --clobber
+          else
+            gh release create v0.1.0 Still-v0.1.0.apk --title "Still v0.1.0" --notes "Initial debug APK build for Still — distraction-free OLED dark Instagram client (Messages + Reels only)."
+          fi
